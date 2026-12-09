@@ -1012,7 +1012,9 @@ function attachStream(video, sources, { live, onFatal, onReady } = {}) {
     if (mp) { try { mp.pause(); mp.unload(); mp.detachMediaElement(); mp.destroy(); } catch { /* ignore */ } mp = null; }
     try { video.pause(); video.removeAttribute('src'); video.load(); } catch { /* ignore */ }
   };
-  const STREAM_DOWN = 'This channel isn\'t responding. It may be offline right now, or your playlist is playing on another device (it works on one at a time). Try another channel.';
+  const STREAM_DOWN = live
+    ? 'This channel isn\'t responding. It may be offline right now, or your playlist is playing on another device (it works on one at a time). Try another channel.'
+    : 'This title isn\'t loading. Your playlist may be playing on another device (it works on one at a time), or the connection dropped. Try again in a moment.';
   const fail = (why) => {
     if (dead) return;
     if (idx < sources.length - 1) { idx++; txUrl = null; txTried = false; cleanup(); start(); return; }
@@ -1026,7 +1028,12 @@ function attachStream(video, sources, { live, onFatal, onReady } = {}) {
     if (isHls && bridge.web && video.canPlayType('application/vnd.apple.mpegurl')) {
       video.src = url;
     } else if (isHls && window.Hls && window.Hls.isSupported()) {
-      hls = new window.Hls({ maxBufferLength: live ? 20 : 60, backBufferLength: 30, enableWorker: true, manifestLoadingMaxRetry: 2, levelLoadingMaxRetry: 3 });
+      // A converted title (txUrl) makes each 10-second piece on request, which can take a while on a
+      // slower computer: give pieces far longer than hls.js's 20 seconds before calling it a failure.
+      const slow = txUrl ? { fragLoadPolicy: { default: { maxTimeToFirstByteMs: 90000, maxLoadTimeMs: 180000,
+        timeoutRetry: { maxNumRetry: 2, retryDelayMs: 0, maxRetryDelayMs: 0 },
+        errorRetry: { maxNumRetry: 3, retryDelayMs: 1000, maxRetryDelayMs: 8000 } } } } : {};
+      hls = new window.Hls({ maxBufferLength: live ? 20 : 60, backBufferLength: 30, enableWorker: true, manifestLoadingMaxRetry: 2, levelLoadingMaxRetry: 3, ...slow });
       hls.on(window.Hls.Events.ERROR, (_e, d) => {
         if (!d.fatal) return;
         if (d.type === window.Hls.ErrorTypes.MEDIA_ERROR && !mediaRecovered) { mediaRecovered = true; hls.recoverMediaError(); return; }

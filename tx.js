@@ -17,6 +17,9 @@ const PLAYABLE_AUDIO = new Set(['aac', 'mp3', 'opus', 'vorbis', 'flac']);
 function ffmpegPath() {
   const exe = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
   const spots = [path.join(process.resourcesPath || '', 'ffmpeg', exe), path.join(__dirname, 'vendor', 'ffmpeg', exe)];
+  // Linux: the bundled static ffmpeg crashes looking up web addresses on many systems, so the
+  // system's own ffmpeg comes first when it's installed.
+  if (process.platform === 'linux') spots.unshift('/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg');
   return spots.find((p) => { try { return fs.statSync(p).isFile(); } catch { return false; } }) || null;
 }
 
@@ -52,6 +55,37 @@ function probe(ff, input) {
 
 // English first, then the default track, then the first.
 const pickAudio = (a) => (a.find((t) => /^(en|eng)$/.test(t.lang)) || a.find((t) => t.def) || a[0] || null);
+
+// The fastest H.264 encoder this computer has. A graphics card's (NVIDIA, Intel, AMD, Apple) turns a
+// 4K film into 1080p several times faster than real time; on the processor alone (libx264) a 10-second
+// piece of a 4K film took longer than 10 seconds, so playback kept stopping and the player gave up.
+// Tried once, with a one-frame test, the first time a title needs converting.
+const ENCODERS = process.platform === 'darwin' ? ['h264_videotoolbox']
+  : process.platform === 'win32' ? ['h264_nvenc', 'h264_qsv', 'h264_amf'] : ['h264_nvenc', 'h264_vaapi'];
+let encoderJob = null;
+function pickEncoder(ff) {
+  if (encoderJob) return encoderJob;
+  encoderJob = (async () => {
+    for (const enc of ENCODERS) {
+      const ok = await new Promise((resolve) => {
+        const p = spawn(ff, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=25', '-frames:v', '5',
+          '-vf', 'format=' + (enc === 'h264_qsv' ? 'nv12' : 'yuv420p'), '-c:v', enc, '-f', 'null', '-'], { windowsHide: true });
+        const t = setTimeout(() => p.kill('SIGKILL'), 8000);
+        p.on('error', () => { clearTimeout(t); resolve(false); });
+        p.on('close', (code) => { clearTimeout(t); resolve(code === 0); });
+      });
+      if (ok) return enc;
+    }
+    return 'libx264';
+  })();
+  return encoderJob;
+}
+function videoArgs(enc) {
+  const scale = 'scale=min(1920\\,iw):-2,format=' + (enc === 'h264_qsv' ? 'nv12' : 'yuv420p');
+  if (enc === 'libx264') return ['-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-crf', '22', '-vf', scale];
+  if (enc === 'h264_nvenc') return ['-c:v', enc, '-preset', 'p2', '-b:v', '8M', '-vf', scale];
+  return ['-c:v', enc, '-b:v', '8M', '-vf', scale];
+}
 
 function start({ resolveLocal } = {}) {
   const ff = ffmpegPath();
@@ -89,11 +123,10 @@ function start({ resolveLocal } = {}) {
         const at = i * SEG;
         const a = pickAudio(info.audio);
         const copyVideo = info.video === 'h264' && !info.deep;
-        const video = copyVideo ? ['-c:v', 'copy']
-          : process.platform === 'darwin' ? ['-c:v', 'h264_videotoolbox', '-b:v', '8M', '-vf', 'scale=min(1920\\,iw):-2,format=yuv420p']
-            : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-vf', 'scale=min(1920\\,iw):-2,format=yuv420p'];
+        const video = copyVideo ? ['-c:v', 'copy'] : videoArgs(await pickEncoder(ff));
         const args = ['-hide_banner', '-loglevel', 'error',
           ...(/^https?:/i.test(input) ? ['-user_agent', UA, '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '4'] : []),
+          ...(copyVideo ? [] : ['-hwaccel', 'auto']),
           '-ss', String(at), '-i', input, '-to', String(at + SEG), '-copyts', '-muxdelay', '0', '-muxpreload', '0',
           '-map', '0:v:0', ...(a ? ['-map', '0:a:' + a.i] : []), ...video,
           ...(a ? (a.codec === 'aac' ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-ac', '2', '-b:a', '192k']) : []),
@@ -122,6 +155,7 @@ function start({ resolveLocal } = {}) {
       const info = await probe(ff, input);
       const a = pickAudio(info.audio);
       const needs = info.video !== 'h264' || info.deep || (a && !PLAYABLE_AUDIO.has(a.codec));
+      if (needs && (info.video !== 'h264' || info.deep)) pickEncoder(ff);
       return { url: base + '/m.m3u8?k=' + secret + '&u=' + encodeURIComponent(original), needs, video: info.video, audio: a ? a.codec : '' };
     },
   };
